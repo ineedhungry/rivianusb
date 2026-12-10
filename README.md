@@ -129,7 +129,8 @@ simply rebooting — fetches and runs `setup-rivianusb` for you.)
 Alternatively, for a Raspberry Pi, flash the prebuilt image and follow the
 [one step setup instructions](doc/OneStepSetup.md). The annotated configuration
 file, with every option documented, is at
-[`pi-gen-sources/00-rivianusb-tweaks/files/rivianusb_setup_variables.conf.sample`](pi-gen-sources/00-rivianusb-tweaks/files/rivianusb_setup_variables.conf.sample).
+[`rivianusb_setup_variables.conf.sample`](rivianusb_setup_variables.conf.sample)
+in the root of this repo.
 
 Key settings for a Rivian:
 
