@@ -1,0 +1,37 @@
+#!/bin/bash -eu
+#
+# Print the current *remote* version id of the rivianusb source, for the
+# auto-update check. Uses UPDATE_CHECK_URL if set (its response body is treated
+# as the version string); otherwise derives the repo's latest-commit id from
+# SOURCE_URL (a Gitea or GitHub archive URL). Prints the id and exits 0; prints
+# nothing and exits 1 if it can't determine it (e.g. offline).
+
+url="${UPDATE_CHECK_URL:-}"
+mode="raw"
+
+if [ -z "$url" ]
+then
+  read -r url mode < <(python3 - "${SOURCE_URL:-}" <<'PY'
+import sys, re
+u = sys.argv[1]
+# Archive URL form: https://host/owner/repo/archive/branch.tar.gz
+m = re.match(r'(https?://[^/]+)/([^/]+)/([^/]+)/archive/(.+)\.tar\.gz$', u)
+if m:
+    host, owner, repo, branch = m.groups()
+    if 'github.com' in host:
+        print(f"https://api.github.com/repos/{owner}/{repo}/commits/{branch} github")
+    else:
+        print(f"{host}/api/v1/repos/{owner}/{repo}/branches/{branch} gitea")
+PY
+)
+fi
+
+[ -n "${url:-}" ] || exit 1
+
+body=$(curl -fsS --max-time 20 "$url" 2>/dev/null) || exit 1
+
+case "${mode:-raw}" in
+  gitea)  python3 -c 'import sys,json; print(json.load(sys.stdin)["commit"]["id"])' <<<"$body" ;;
+  github) python3 -c 'import sys,json; print(json.load(sys.stdin)["sha"])'          <<<"$body" ;;
+  *)      printf '%s' "$body" | tr -d '\n' | head -c 64; echo ;;
+esac

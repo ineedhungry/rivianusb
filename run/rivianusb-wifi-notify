@@ -1,0 +1,48 @@
+#!/bin/bash
+# NetworkManager dispatcher script: announce when wlan0 comes up, distinguishing
+# the home network from the car's hotspot.
+#
+# We decide "home vs away" by NAS reachability, NOT by SSID: the primary network
+# is configured via netplan directly, so the config's $SSID may not match the
+# live SSID. Home = the NAS is reachable directly on the LAN; away (car hotspot)
+# = it isn't (or we're already on the VPN). This also matches the VPN logic.
+#
+# Installed to /etc/NetworkManager/dispatcher.d/90-rivianusb-wifi-notify by
+# setup/pi/configure.sh. NM runs dispatcher scripts as root with (interface,
+# action) as $1/$2.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+interface="$1"
+action="$2"
+[ "$interface" = "wlan0" ] && [ "$action" = "up" ] || exit 0
+
+CONF=/root/rivianusb_setup_variables.conf
+set -a
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF" 2>/dev/null
+set +a
+
+log() { logger -t rivianusb-wifi -- "$*"; }
+export -f log
+
+ssid=$(iw dev wlan0 link 2>/dev/null | grep -m1 'SSID:' | sed 's/.*SSID: //')
+sig=$(iw dev wlan0 link 2>/dev/null | grep -m1 'signal:' | sed 's/.*signal: //')
+ip4=$(ip -4 -o addr show wlan0 2>/dev/null | awk '{print $4}' | head -1)
+
+# Home = NAS reachable directly. If the VPN (wg0) is already up we're definitely
+# away (it only comes up away from home). Otherwise probe the NAS on the LAN.
+NAS_IP="${ARCHIVE_SERVER:-}"
+[ -n "$NAS_IP" ] || exit 0
+if ip link show wg0 >/dev/null 2>&1
+then
+  label="in-car WiFi"
+elif ping -c1 -W2 "$NAS_IP" >/dev/null 2>&1
+then
+  label="WiFi"
+else
+  label="in-car WiFi"
+fi
+
+/root/bin/send-push-message "${NOTIFICATION_TITLE:-RivianUSB}" \
+  "Connected to ${label} — ${ssid:-?} (${sig:-?}), ${ip4:-}"
+exit 0

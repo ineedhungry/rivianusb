@@ -1,0 +1,53 @@
+#!/bin/bash -eu
+# add-wifi-network: add an extra WiFi network to wlan0 as a lower-priority
+# fallback (e.g. the car's hotspot), so the Pi prefers the primary/home network
+# when it's in range and falls back to this otherwise. One radio serves one link
+# at a time; NetworkManager auto-connects to whichever is available, preferring
+# the lower route-metric.
+#
+# The password is read interactively (never passed on the command line or seen
+# by anyone) and written to a root-only (0600) netplan file.
+#
+# Usage: sudo add-wifi-network "SSID" [route-metric]   (default metric 700)
+
+if [ "${1:-}" = "" ]
+then
+  echo "usage: sudo add-wifi-network \"SSID\" [route-metric]" >&2
+  exit 1
+fi
+
+SSID="$1"
+METRIC="${2:-700}"
+slug=$(printf '%s' "$SSID" | tr -cd '[:alnum:]' | tr '[:upper:]' '[:lower:]')
+[ -n "$slug" ] || slug=secondary
+file="/etc/netplan/96-rivian-${slug}.yaml"
+
+printf 'WiFi password for "%s": ' "$SSID" >&2
+read -rs PSK
+echo >&2
+
+/root/bin/remountfs_rw
+
+( umask 077
+  cat > "$file" <<EOF
+network:
+  version: 2
+  wifis:
+    wlan-${slug}:
+      renderer: NetworkManager
+      match:
+        name: "wlan0"
+      dhcp4: true
+      dhcp4-overrides:
+        route-metric: ${METRIC}
+      access-points:
+        "${SSID}":
+          password: "${PSK}"
+EOF
+)
+unset PSK
+chmod 600 "$file"
+
+netplan generate
+netplan apply
+echo "Added WiFi '${SSID}' (route-metric ${METRIC}) -> ${file}"

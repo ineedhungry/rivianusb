@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: "⛔ Check if your problem has been reported already"
+    url: https://github.com/ineedhungry/rivianusb/issues
+    about: "Please check if the problem you're encountering has already been reported. Check both opened and closed issues, as well as the Wiki."

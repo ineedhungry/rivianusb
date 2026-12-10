@@ -1,0 +1,364 @@
+#####################################################################
+# SAMPLE CONFIGURATION FILE FOR RIVIANUSB Pi Setup
+#
+# rivianusb is a fork of teslausb (https://github.com/marcone/teslausb)
+# adapted for Rivian's Gear Guard / Drive Cam, which records to a FAT32 USB
+# drive; the car creates GearGuardVideo / RoadCam / IncidentCam folders on it.
+#
+# Example config file for setup. Lines with "#" are comments/ignored.
+# Remove the "#" before "export" to activate a line. Be sure to rename this file
+# to "rivianusb_setup_variables.conf" and place it in the "boot" folder of your
+# SD card.
+#
+######################################################################
+
+# Wifi setup information.
+# You do not need to set these variables if networking is already configured
+# and you ran the "install.sh" script.
+# Note that some devices, like Raspberry Pi Zero W, only support 2.4 GHz wifi.
+export SSID='your_ssid'
+export WIFIPASS='your_pass'
+
+# Optional: a fallback WiFi network on wlan0, lower priority than the primary
+# above -- e.g. the car's own hotspot, so the Pi stays online (and can upload
+# over the WireGuard VPN) while away from home. NetworkManager prefers the
+# primary when it's in range and falls back to this otherwise. A higher
+# route-metric = lower priority (default 700). You can also add one at any time
+# with:  sudo /root/bin/add-wifi-network "SSID"
+#export SECONDARY_SSID='your_car_hotspot'
+#export SECONDARY_WIFIPASS='your_car_hotspot_pass'
+#export SECONDARY_WIFI_METRIC=700
+
+# Optional: WireGuard VPN, so the Pi can reach the NAS from anywhere (e.g. over
+# the car hotspot above) to upload footage continuously -- not just when parked
+# on the home WiFi. Setup does NOT store the tunnel config here (it holds a
+# private key); instead place your client config -- for example the one your router's
+# WireGuard VPN server generates -- at /mutable/wireguard/wg0.conf. It's on the
+# data drive, so it survives an OS reflash and is never committed to the repo.
+# Its AllowedIPs decide routing: 0.0.0.0/0 for a full tunnel (all traffic via
+# home), or your LAN subnet (e.g. 192.168.1.0/24) for a split tunnel (only NAS
+# traffic via home). Setup installs it and brings the tunnel up at boot.
+
+# Variables for CIFS (Windows/Mac file sharing) archiving.
+# If you want to use rsync, rclone, or NFS, delete or comment out this section
+# and uncomment the rsync or rclone section below.
+export ARCHIVE_SYSTEM=cifs
+export ARCHIVE_SERVER=your_archive_name_or_ip
+export SHARE_NAME='your_archive_share/optional_path_on_share'
+export SHARE_USER=username
+export SHARE_PASSWORD='password'
+# the cifs options below usually don't need to be specified
+# export SHARE_DOMAIN=domain
+# export CIFS_VERSION="3.0"
+# export CIFS_SEC="ntlm"
+
+# Variables for rsync archiving
+# For instructions setting up SSH Public Key authentication, view:
+# https://github.com/marcone/teslausb/blob/main-dev/doc/SetupRSync.md#step-1-authentication
+#export ARCHIVE_SYSTEM=rsync
+#export RSYNC_USER=username
+#export RSYNC_SERVER=hostname_or_ip
+#export RSYNC_PATH=path_on_server
+
+# Variables for rclone archiving
+# If you are using rclone to archive to a local (non-cloud) server,
+# you may want to set the ARCHIVE_SERVER variable to the name or
+# ip of you local server instead.
+#export ARCHIVE_SYSTEM=rclone
+#export ARCHIVE_SERVER=8.8.8.8
+#export RCLONE_DRIVE="remotename"
+#export RCLONE_PATH="remotepathname"
+# The following is optional
+#export RCLONE_FLAGS=()
+
+# Variables for NFS archiving
+# Note: SHARE_NAME must be the exact export path on the NAS (e.g. /volume1/RivianCam)
+#export ARCHIVE_SYSTEM=nfs
+#export ARCHIVE_SERVER=hostname_or_ip
+#export SHARE_NAME='/volume1/RivianCam'
+
+# The DATA_DRIVE option (formerly USB_DRIVE) is used to specify that you want
+# to store recordings on a different drive than the boot drive. If you don't
+# plan on using an sd card at all (i.e. you are both booting from and storing
+# recordings on the USB drive), or are ONLY using an sd card (i.e. boot from
+# and store recordings on sd card), do NOT uncommment this line.
+# This should be set to the device name of the drive, e.g. /dev/sda for a drive
+# connected to a USB port, or /dev/nvme0n1 for an onboard NVME drive.
+# NOTE: the specified drive will be wiped and repartitioned.
+# export DATA_DRIVE=/dev/sda
+
+# rivianusb takes periodic snapshots of the emulated drive so it can keep a
+# continuous record even though the car overwrites older footage. This is the
+# interval, in seconds, between snapshots. The default (below) is fine for most
+# users; lower it if the car keeps only a short buffer of continuous footage.
+# export SNAPSHOT_INTERVAL=480 # this number is in seconds
+
+# The top-level folders the Rivian writes camera footage to on the USB drive
+# (case-sensitive). Defaults to the folders a Rivian creates. You normally do
+# NOT need to change this; override only if your vehicle/firmware uses different
+# folder names.
+# export CAM_DIRS="GearGuardVideo RoadCam IncidentCam"
+#
+# RoadCam/DriveStream is the continuous dashcam stream (large). Like a rolling
+# dashcam buffer it is kept in snapshots but NOT uploaded to the archive share
+# by default. Set this to true if you want the continuous stream archived too.
+# export ARCHIVE_DRIVESTREAM=true
+
+# Notes on sd card and image sizes:
+#   * Rivian requires the CAM drive to be at least 128 GB, so use a 128 GB or
+#     larger sd card (or USB drive, when using Pi4).
+#   * The setup script will keep a fixed 6 GB of space in reserve regardless of
+#     sd card size.
+#   * CAM_SIZE is how large the drive the car sees will be. Rivian requires at
+#     least 128 GB, so 128G is the recommended minimum.
+export CAM_SIZE=128G
+
+# IMPORTANT: Rivian only reads FAT32-formatted drives, so the CAM image must be
+# FAT32. This is the default (USE_EXFAT is false). Do NOT enable ExFAT - the car
+# will not recognize an ExFAT drive.
+# export USE_EXFAT=false
+
+# Uncomment to enable a Samba/CIFS server that makes the recordings available
+# as a network share named [GearGuardvideo].
+# This is optional, as you can also access recordings via the web interface.
+#export SAMBA_ENABLED=true
+# uncomment to enable guest access to the Samba server
+#export SAMBA_GUEST=true
+
+# Uncomment to enable rivianusb to act as a wifi access point with the given
+# SSID, so you can access it while on the road. This should work on Raspberry Pi
+# but may not work on other devices.
+#export AP_SSID='RIVIANUSB WIFI'
+# Change this! The setup script will not accept the default 'password'
+# Also note that the wifi password must be at least 8 characters.
+#export AP_PASS='password'
+# IP address is optional. The AP will give its clients IP addresses in the
+# x.x.x.10-254 range so make sure you don't put the AP's IP address in
+# that range.
+#export AP_IP='192.168.66.1'
+
+# Uncomment if you'd like to password protect the web interface
+# WARNING: Anyone on the $SSID (and $AP_SSID if configured) wifi network can
+# freely interact with the web interface if it isn't secured!
+# export WEB_USERNAME='pi'
+# export WEB_PASSWORD='raspberry'
+
+# Uncomment this if you are using Raspberry Pi OS and want to set the time
+# zone to something other than the default 'BST' timezone.
+# Can be an actual time zone, or "auto" to attempt automatic timezone detection
+# export TIME_ZONE="America/Los_Angeles"
+
+# By default there is a 20 second delay between connecting to wifi and
+# starting the archiving of recorded clips. Uncomment this to change
+# the duration of that delay
+# export ARCHIVE_DELAY=20
+
+# While the archive (NAS) stays reachable -- e.g. parked at home or always on
+# the VPN -- re-archive every this many minutes so continuously-written footage
+# (Gear Guard while parked) uploads without waiting for a reboot or for the NAS
+# to go unreachable. Default 15. Set to 0 to disable periodic re-archiving.
+# export ARCHIVE_POLL_MINUTES=15
+
+# Uncomment if you want to override the default hostname of "rivianusb"
+# export RIVIANUSB_HOSTNAME=rivianusb-R1T
+
+# uncomment to define an SSH public key that can be utilized to SSH into
+# the device as root
+# export SSH_ROOT_PUBLIC_KEY='ssh-rsa AAAAB3NzaC1yc2EAAAADA... user@host.domain'
+
+# uncomment to disable password SSH authentication for all users
+# export SSH_DISABLE_PASSWORD_AUTHENTICATION=true
+
+# Push notifications consist of a title and a message.
+# By default RIVIANUSB_HOSTNAME is used as the title, but you can
+# set a custom title by setting the following variable.
+# export NOTIFICATION_TITLE="rivianusb Notification"
+
+# Uncomment if setting up Signal_cli notifications
+# export SIGNAL_ENABLED=true
+# export SIGNAL_URL=http://<url>:8080
+# export SIGNAL_FROM_NUM=country_code_and_number_configured_with_signal
+# export SIGNAL_TO_NUM=country_code_and_number_configured_with_signal
+
+# Uncomment if setting up Pushover push notifications
+# export PUSHOVER_ENABLED=true
+# export PUSHOVER_USER_KEY=user_key
+# export PUSHOVER_APP_KEY=app_key
+
+# Uncomment if setting up Gotify push notifications
+# export GOTIFY_ENABLED=true
+# export GOTIFY_DOMAIN=https://gotify.domain.com
+# export GOTIFY_APP_TOKEN=put_your_token_here
+# export GOTIFY_PRIORITY=5
+
+# Uncomment if setting up IFTTT push notifications
+# export IFTTT_ENABLED=true
+# export IFTTT_EVENT_NAME=put_your_event_name_here
+# export IFTTT_KEY=put_your_key_here
+
+# Uncomment if setting up Discord push notifications
+# export DISCORD_ENABLED=true
+# export DISCORD_WEBHOOK_URL=put_your_webhook_url_here
+
+# Uncomment if setting up AWS SNS notifications
+# export SNS_ENABLED=true
+# export AWS_REGION=us-east-1
+# export AWS_ACCESS_KEY_ID=put_your_accesskeyid_here
+# export AWS_SECRET_ACCESS_KEY=put_your_secretkey_here
+# export AWS_SNS_TOPIC_ARN=put_your_sns_topicarn_here
+
+# Uncomment if setting up Telegram notifications
+# export TELEGRAM_ENABLED=true
+# export TELEGRAM_CHAT_ID=123456789
+# export TELEGRAM_BOT_TOKEN=bot123456789:abcdefghijklmnopqrstuvqxyz987654321
+# export TELEGRAM_SILENT_NOTIFY=false
+
+# Uncomment if setting up Webhook notifications
+# export WEBHOOK_ENABLED=true
+# export WEBHOOK_URL=http://domain/path
+
+# Uncomment if setting up Slack notifications
+# export SLACK_ENABLED=true
+# export SLACK_WEBHOOK_URL=http://domain/path
+
+# Uncomment if setting up Matrix notifications
+# export MATRIX_ENABLED=true
+# export MATRIX_SERVER_URL=https://matrix.org
+# export MATRIX_USERNAME=put_your_matrix_username_here
+# export MATRIX_PASSWORD='put_your_matrix_password_here'
+# export MATRIX_ROOM='put_the_matrix_target_room_id_here'
+
+# Uncomment if setting up shell notifications.
+# export NOTIFICATION_COMMAND_ENABLED=true
+# export NOTIFICATION_COMMAND_START="ssh root@remote-server 'command args'"
+# export NOTIFICATION_COMMAND_FINISH="ssh root@remote-server 'command args'"
+
+# Periodic upload-progress notifications. In addition to the start ("Archiving N
+# files (size)...") and finish notifications, send an "Upload N% complete" push
+# while a large archive is uploading. Fires each time overall progress crosses
+# UPLOAD_PROGRESS_STEP percent (default 25, i.e. ~25/50/75%). Uses whichever
+# notification providers you've enabled below.
+#export UPLOAD_PROGRESS_NOTIFY=true
+#export UPLOAD_PROGRESS_STEP=25
+
+# Uncomment if setting up ntfy notifications
+#export NTFY_ENABLED=true
+#export NTFY_URL=https://ntfy.example.com/yourtopic
+#export NTFY_TOKEN=your_token_if_needed
+#export NTFY_PRIORITY=3
+
+# Trigger file support.
+# Rivian has no clip-type split, so only a single "any clip changed" trigger is
+# supported. Uncomment to create a trigger file in the archive root after each
+# archive run completes (useful for downstream processing/automation).
+# export TRIGGER_FILE_ANY=ARCHIVE_UPLOADED
+
+################################################################################
+# !!!!!!!!!!!!!!!!!!!!!!! KEEPING THE DEVICE POWERED WHILE PARKED !!!!!!!!!!!!!!!
+#
+# NOTE: Unlike Tesla, Rivian exposes no public API (and no BLE command set) that
+# rivianusb can use to keep the vehicle awake or to power the USB port through
+# sleep. The Tesla "Keep Car Awake" integrations (TeslaFi/Tessie/BLE/Webhook)
+# do NOT apply to a Rivian and have no effect here.
+#
+# What this means in practice:
+#   * Drive Cam footage recorded while you are DRIVING is written to the USB
+#     drive automatically, and rivianusb archives it normally.
+#   * Whether the USB-C port stays powered while the car is parked/asleep - and
+#     therefore whether the Pi can capture parked Gear Guard events - depends on
+#     your vehicle's firmware and settings, and is not something rivianusb can
+#     control.
+#
+# The reliable way to keep the Pi running regardless of the car's power state is
+# to power it from a battery/UPS HAT rather than relying on the car's USB port.
+# See the teslausb wiki for UPS HAT options:
+#   https://github.com/marcone/teslausb/wiki/Hardware
+################################################################################
+
+# Temperature Monitor
+#   Uncommenting any of the following parameters will activate temperature
+#   monitoring, which checks temperature once a minute and retains the maximum
+#   value until the device is reset or powered-off. Values are in milli-degrees C
+#   (e.g. 68.0C = 68000).
+#export TEMPERATURE_WARNING=68000
+#export TEMPERATURE_CAUTION=55000
+#export TEMPERATURE_INTERVAL=60
+#   At the end of each archiving process the device typically runs hotter,
+#   making it a good time to capture temperature.
+export TEMPERATURE_POSTARCHIVE=true
+
+# UPS battery monitor. If you have a UPS/battery HAT with a MAX17040-style fuel
+# gauge on I2C 0x36 (e.g. Geekworm X1200 / X728), enable this to show the battery
+# percentage in the web UI. Setup enables I2C (a reboot is required afterwards
+# for the reading to work), installs the reader + python3-smbus/libgpiod/i2c-tools,
+# and fetches the upstream Geekworm/Suptronics x120x scripts to /root/x120x so
+# they can be run natively (e.g. 'sudo python3 /root/x120x/pld-trixie.py').
+#export BATTERY_MONITOR_ENABLED=true
+
+# Graceful low-battery shutdown. When BATTERY_MONITOR_ENABLED=true, a watchdog
+# shuts the Pi down cleanly (and sends a push notification) once the charge
+# falls to this percentage WHILE RUNNING ON BATTERY -- i.e. the adapter has been
+# lost (car asleep / unplugged). It never shuts down while plugged in, so
+# charging up through the threshold won't trigger it. Default is 20.
+#export LOW_BATTERY_PERCENT=20
+
+# Shut down as soon as uploads are done when running on battery (recommended if
+# your drives are too short to recharge the pack). When BATTERY_MONITOR_ENABLED=
+# true and this is set, the Pi shuts down cleanly (with a push notification) once
+# it's idle on battery -- i.e. footage has finished archiving to the NAS, or it
+# can't reach the NAS to upload -- instead of draining the pack down to
+# LOW_BATTERY_PERCENT. It never shuts down while plugged in or mid-upload, and
+# requires ~30s of confirmed battery power so a WiFi/power blip can't trigger it.
+# The Pi powers back on automatically when the car restores USB power.
+#export SHUTDOWN_WHEN_DONE_ON_BATTERY=true
+
+# Media sync: push playback media (Movies/Music/Pictures) from the NAS onto the
+# drive the Rivian sees, so you can manage what the car plays from the NAS. This
+# is the "download" half of the two-way flow -- footage still uploads drive->NAS.
+# It runs during each archive pass (while the drive is safely detached from the
+# car), so new media appears the next time the car wakes. Put your media under a
+# "media/" folder on the archive share, e.g. media/Movies, media/Music,
+# media/Pictures. Media shares the drive with footage, so size the cam disk
+# accordingly (the free-space pruner only deletes footage, never your media).
+#export MEDIA_SYNC_ENABLED=true
+# NAS folder to sync from (default: the "media" folder on the archive share):
+#export MEDIA_SOURCE=/mnt/archive/media
+# Which subfolders to sync (default shown):
+#export MEDIA_SYNC_DIRS="Movies Music Pictures"
+# Mirror deletions too (remove files from the drive once gone from the NAS):
+#export MEDIA_SYNC_DELETE=false
+
+# Uncomment if you want to increase the size of the root
+# filesystem so there's extra space for installing additional
+# software. This only works if the backing store partition hasn't
+# been created yet, i.e. during early setup, and requires an extra
+# reboot. Sizes can be specified as for example "500M" or "2G"
+# export INCREASE_ROOT_SIZE=500M
+
+# Uncomment if you want to have setup automatically install some
+# additional packages during setup. This only works if there is enough
+# free space available on the root partition to install the requested packages.
+# Requested packages should be space delineated
+# export INSTALL_USER_REQUESTED_PACKAGES="iftop mosh sysstat"
+
+# Uncomment if you want to use different vm/cpu parameters.
+# Leave commented to use the defaults, or set to 'default' to use the system
+# defaults.
+#export DIRTY_BACKGROUND_BYTES=65536
+#export DIRTY_RATIO=80
+#export CPU_GOVERNOR=conservative
+
+# --- Self-update source (rivianusb fork) --------------------------------------
+# SOURCE_URL points the self-update mechanism at the repo's source tarball
+# (any GitHub or Gitea /<owner>/<repo>/archive/<branch>.tar.gz URL works).
+export SOURCE_URL=https://github.com/ineedhungry/rivianusb/archive/main.tar.gz
+
+# Automatic upgrades. When enabled, the Pi checks the source repo for a newer
+# version and, if found, runs 'setup-rivianusb upgrade' (which REBOOTS). To avoid
+# interrupting anything, it only does this when it's plugged in (never on
+# battery) and idle after uploads have finished, and only when the remote
+# version actually changed. It checks at most once every AUTO_UPGRADE_INTERVAL_
+# HOURS. Requires SOURCE_URL to be a Gitea/GitHub archive URL (or set
+# UPDATE_CHECK_URL to something whose response body is a version string).
+#export AUTO_UPGRADE=true
+#export AUTO_UPGRADE_INTERVAL_HOURS=6

@@ -1,0 +1,41 @@
+#!/bin/bash
+# Friendly, Geekworm-style readout for the X1200 UPS, built on read-battery
+# (gpiod v2 + I2C fuel gauge). Unlike the upstream gpiozero scripts, this works
+# on rivianusb's read-only root filesystem.
+#
+#   battery-status            print one line and exit
+#   battery-status --watch    refresh every 5s (Ctrl-C to stop)
+#
+# read-battery prints: "<percent> <voltage> <ac>"  (ac: 1=AC, 0=battery, -1=unknown)
+
+READER=/root/bin/read-battery
+
+one_line() {
+  local out pct volt ac level power
+  if ! out=$("$READER" 2>/dev/null); then
+    echo "Battery: unavailable (fuel gauge not responding)"
+    return 1
+  fi
+  set -- $out
+  pct=${1:-0}; volt=${2:-0}; ac=${3:--1}
+
+  if   [ "$pct" -lt 5  ]; then level="Critical"
+  elif [ "$pct" -lt 20 ]; then level="Low"
+  elif [ "$pct" -lt 60 ]; then level="OK"
+  else                        level="Good"
+  fi
+
+  case "$ac" in
+    1) power="Plugged in" ;;
+    0) power="On battery" ;;
+    *) power="Unknown" ;;
+  esac
+
+  printf 'Battery: %s%% (%s), Voltage: %sV, AC Power: %s\n' "$pct" "$level" "$volt" "$power"
+}
+
+if [ "${1:-}" = "--watch" ]; then
+  while true; do one_line; sleep 5; done
+else
+  one_line
+fi

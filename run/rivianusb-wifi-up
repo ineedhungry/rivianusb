@@ -1,0 +1,59 @@
+#!/bin/bash
+# Bring wlan0 online after boot, then announce it via send-push-message.
+#
+# On this read-only NetworkManager appliance a single netplan run at cold boot
+# can fail to associate (weak signal, a DFS channel, or reg-domain timing) and
+# NetworkManager then gives up without retrying -- leaving wlan0 down with no
+# uplink (the car has no ethernet). This re-applies netplan a few times until
+# wlan0 actually has an IPv4 address, then sends a "booted" notification. A
+# companion NM dispatcher (rivianusb-wifi-notify) sends a separate "connected to
+# WiFi" message whenever wlan0 comes up.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+CONF=/root/rivianusb_setup_variables.conf
+set -a
+# shellcheck disable=SC1090
+[ -r "$CONF" ] && . "$CONF"
+set +a
+
+log() { logger -t rivianusb-wifi -- "$*"; echo "$*"; }
+export -f log
+
+has_ip() { ip -4 addr show wlan0 2>/dev/null | grep -q 'inet '; }
+have_wlan0() { [ -d /sys/class/net/wlan0 ]; }
+
+# Make sure the 5 GHz channels are permitted as early as possible.
+iw reg set "${WIFI_COUNTRY:-US}" 2>/dev/null || true
+
+attempt=0
+if have_wlan0
+then
+  while [ "$attempt" -lt 5 ] && ! has_ip
+  do
+    attempt=$((attempt + 1))
+    log "bringing up wlan0 (attempt $attempt)"
+    netplan apply 2>/dev/null || true
+    for _ in 1 2 3 4 5
+    do
+      has_ip && break
+      sleep 3
+    done
+  done
+fi
+
+if has_ip
+then
+  ip4=$(ip -4 -o addr show wlan0 | awk '{print $4}' | head -1)
+  ssid=$(iw dev wlan0 link 2>/dev/null | grep -m1 'SSID:' | sed 's/.*SSID: //')
+  sig=$(iw dev wlan0 link 2>/dev/null | grep -m1 'signal:' | sed 's/.*signal: //')
+  msg="Booted & online — wlan0 on ${ssid:-?} (${sig:-?}), ${ip4:-}"
+elif have_wlan0
+then
+  msg="Booted — wlan0 failed to connect after ${attempt} attempts."
+else
+  msg="Booted."
+fi
+
+log "$msg"
+/root/bin/send-push-message "${NOTIFICATION_TITLE:-RivianUSB}" "$msg" || log "booted push failed"
+exit 0

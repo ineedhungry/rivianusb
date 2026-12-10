@@ -1,0 +1,18 @@
+#!/bin/bash
+# NetworkManager dispatcher: re-evaluate the WireGuard tunnel when a network
+# interface comes up (boot race, or a WiFi switch between home and the car
+# hotspot). Delegates to rivianusb-vpn-up, which brings the tunnel up only when
+# away from home (NAS not directly reachable) and takes it down at home.
+# Installed to /etc/NetworkManager/dispatcher.d/50-rivianusb-vpn by configure.sh.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+interface="$1"
+action="$2"
+[ "$action" = "up" ] || exit 0
+# Ignore the tunnel's own interface (avoid a loop) and loopback.
+case "$interface" in
+  wg0|lo) exit 0 ;;
+esac
+
+[ -x /root/bin/rivianusb-vpn-up ] && /root/bin/rivianusb-vpn-up
+exit 0

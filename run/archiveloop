@@ -1,0 +1,1091 @@
+#!/bin/bash -eu
+
+if [ "${BASH_SOURCE[0]}" != "$0" ]
+then
+  echo "${BASH_SOURCE[0]} must be executed, not sourced"
+  return 1 # shouldn't use exit when sourced
+fi
+
+# Unload the module that was loaded by cmdline.txt
+modprobe -r g_ether
+
+export LOG_FILE=/mutable/archiveloop.log
+
+# Top-level folders the Rivian writes camera footage to on the emulated USB
+# drive, and where snapshots mirror it. Overridable for other vehicles.
+export CAM_DIRS="${CAM_DIRS:-GearGuardVideo RoadCam IncidentCam}"
+export CAM_MIRROR_DIR="${CAM_MIRROR_DIR:-/mutable/cam}"
+# RoadCam/DriveStream is the continuous dashcam stream (large); like Tesla's
+# RecentClips it is retained in snapshots but not archived to the share by
+# default. Set ARCHIVE_DRIVESTREAM=true to archive it too.
+export ARCHIVE_DRIVESTREAM="${ARCHIVE_DRIVESTREAM:-false}"
+
+function log () {
+  echo "$( date ):" "$@" >> "$LOG_FILE"
+  if [[ "$(stat --format="%s" "$LOG_FILE")" -gt 1000000 ]]
+  then
+    local log_file2="${LOG_FILE}.2"
+    tail -n 5000 "$LOG_FILE" > "${log_file2}"
+    mv "$log_file2" "$LOG_FILE"
+    log "(log truncated)"
+  fi
+}
+
+function log_errors_on_exit {
+  log "archiveloop exited with code $1. Recent errors follow"
+  journalctl -n 15 -u rivianusb >> "$LOG_FILE"
+  log "end of errors."
+  exit "$1"
+}
+
+if [ "${FLOCKED:-}" != "$0" ]
+then
+  if FLOCKED="$0" flock -en -E 99 "$0" "$0" "$@" || case "$?" in
+  99) echo already running
+      exit 99
+      ;;
+  *)  log_errors_on_exit $?
+      ;;
+  esac
+  then
+    # success
+    log_errors_on_exit 0
+  fi
+fi
+
+export CAM_MOUNT=/mnt/cam
+export MUSIC_MOUNT=/mnt/music
+
+# read the setup variables and define other environment variables and functions
+source /root/bin/envsetup.sh
+
+# led triggers may have been built as modules, so try
+# to load them
+if ! grep -q timer "$STATUSLED/trigger"
+then
+  modprobe ledtrig-timer || log "timer LED trigger unavailable"
+fi
+if ! grep -q heartbeat "$STATUSLED/trigger"
+then
+  modprobe ledtrig-heartbeat || log "heartbeat LED trigger unavailable" 
+fi
+
+if [ -z "${ARCHIVE_SERVER+x}" ]
+then
+  case "${ARCHIVE_SYSTEM:-none}" in
+    rsync)
+      export ARCHIVE_SERVER="$RSYNC_SERVER"
+      ;;
+    rclone)
+      export ARCHIVE_SERVER="8.8.8.8"
+      ;;
+    none)
+      export ARCHIVE_SERVER=localhost
+      ;;
+    *)
+      log "ARCHIVE_SERVER not set"
+      exit 1
+      ;;
+  esac
+elif [ "${ARCHIVE_SYSTEM:-none}" = "cifs" ] || [ "${ARCHIVE_SYSTEM:-none}" = "nfs" ]
+then
+  # For CIFS and NFS
+  [[ -n "${SHARE_NAME:-}" && -f /backingfiles/cam_disk.bin ]] && export ARCHIVE_MOUNT=/mnt/archive
+  [[ -n "${MUSIC_SHARE_NAME:-}" && -f /backingfiles/music_disk.bin ]] && export MUSIC_ARCHIVE_MOUNT=/mnt/musicarchive
+fi
+
+function timestamp () {
+  local prefix=${1:-}
+  while IFS= read -r line
+  do
+    echo "$(date): $prefix$line"
+  done
+}
+
+function fix_errors_in_image () {
+  local image="$1"
+  log "Running fsck on $image..."
+  loopback=$(losetup_find_show -P "$image")
+  # Use -p repair arg. It works with vfat and exfat.
+  /sbin/fsck "${loopback}p1" -- -p |& timestamp '| ' >> "$LOG_FILE" || echo ""
+  losetup -d "$loopback"
+  log "Finished fsck on $image."
+}
+
+function archive_is_reachable () {
+  local reachable=true
+
+  /root/bin/archive-is-reachable.sh "$ARCHIVE_SERVER" || reachable=false
+
+  if [ "$reachable" = false ]
+  then
+    false
+    return
+  fi
+  true
+}
+
+# --- Shut down when idle on UPS battery ------------------------------------
+# For short drives that can't recharge the pack, keep the Pi up only while it
+# has work to do: once uploads are done (or it can't upload) and it's running on
+# battery, shut down cleanly to conserve charge. Gated by
+# SHUTDOWN_WHEN_DONE_ON_BATTERY (and BATTERY_MONITOR_ENABLED). Requires ~30s of
+# confirmed battery power so a brief WiFi/power blip can't trigger it.
+BATT_SHUTDOWN_LAST_CHECK=0
+BATT_SHUTDOWN_CONFIRM=0
+
+function on_battery () {
+  # 0/true when running on UPS battery (adapter lost); 1/false otherwise/unknown.
+  [ -x /root/bin/read-battery ] || return 1
+  local ac
+  ac=$(/root/bin/read-battery 2>/dev/null | awk '{print $3}') || return 1
+  [ "$ac" = "0" ]
+}
+
+function shutdown_idle_on_battery () {
+  local info pct volt
+  info=$(/root/bin/read-battery 2>/dev/null)
+  pct=$(echo "$info" | awk '{print $1}')
+  volt=$(echo "$info" | awk '{print $2}')
+  log "Idle on battery (${pct}% ${volt}V) with uploads done - shutting down to conserve the pack."
+  /root/bin/send-push-message "${NOTIFICATION_TITLE:-RivianUSB}:" \
+    "Uploads done, running on battery (${pct}%) - shutting down to save the pack." \
+    || log "Couldn't send shutdown push message (likely no internet)."
+  sync
+  sleep 5
+  shutdown -h now "rivianusb: idle on battery" || poweroff
+}
+
+# Call once per wait-loop iteration; self-rate-limits and confirms.
+function maybe_shutdown_when_idle_on_battery () {
+  [ "${BATTERY_MONITOR_ENABLED:-false}" = "true" ] || return 0
+  [ "${SHUTDOWN_WHEN_DONE_ON_BATTERY:-false}" = "true" ] || return 0
+  # Never shut down while an auto-upgrade is applying; let it finish first.
+  if systemctl is-active --quiet rivianusb-auto-upgrade.service
+  then
+    BATT_SHUTDOWN_CONFIRM=0
+    return 0
+  fi
+  local now
+  now=$(date +%s)
+  [ $((now - BATT_SHUTDOWN_LAST_CHECK)) -ge 15 ] || return 0
+  BATT_SHUTDOWN_LAST_CHECK=$now
+  if on_battery
+  then
+    BATT_SHUTDOWN_CONFIRM=$((BATT_SHUTDOWN_CONFIRM + 1))
+  else
+    BATT_SHUTDOWN_CONFIRM=0
+  fi
+  [ "$BATT_SHUTDOWN_CONFIRM" -ge 2 ] && shutdown_idle_on_battery
+  return 0
+}
+
+# Send occasional "upload N% complete" pushes while archiving, by reading rsync's
+# --info=progress2 output from /tmp/rsynclog. Gated by UPLOAD_PROGRESS_NOTIFY;
+# fires each time overall progress crosses another UPLOAD_PROGRESS_STEP percent.
+# Runs in the background during the upload and is killed when it finishes.
+function upload_progress_monitor () {
+  [ "${UPLOAD_PROGRESS_NOTIFY:-false}" = "true" ] || return 0
+  local step="${UPLOAD_PROGRESS_STEP:-25}"
+  local last=0 pct
+  while true
+  do
+    sleep 30
+    pct=$(grep -oE '[0-9]+%' /tmp/rsynclog 2>/dev/null | tail -1 | tr -d '%')
+    [ -n "${pct:-}" ] || continue
+    if [ "$pct" -ge $((last + step)) ] && [ "$pct" -lt 100 ]
+    then
+      last=$pct
+      /root/bin/send-push-message "$NOTIFICATION_TITLE:" "Upload ${pct}% complete" \
+        || log "failed to send progress push"
+    fi
+  done
+}
+
+# Auto-upgrade from the source repo, but only when safe: opt-in via AUTO_UPGRADE,
+# only while plugged in (never on battery), only when idle in the post-upload
+# wait, and only if the remote version actually changed. Applying an upgrade
+# reboots the Pi. Checked at most once every AUTO_UPGRADE_INTERVAL_HOURS.
+AUTO_UPGRADE_LAST_CHECK=0
+AUTO_UPGRADE_MARKER=/mutable/.rivianusb-version
+
+function maybe_auto_upgrade () {
+  [ "${AUTO_UPGRADE:-false}" = "true" ] || return 0
+  # never upgrade (and reboot) while running on battery
+  if [ "${BATTERY_MONITOR_ENABLED:-false}" = "true" ] && on_battery
+  then
+    return 0
+  fi
+  local now interval
+  now=$(date +%s)
+  interval=$(( ${AUTO_UPGRADE_INTERVAL_HOURS:-6} * 3600 ))
+  [ $((now - AUTO_UPGRADE_LAST_CHECK)) -ge "$interval" ] || return 0
+  AUTO_UPGRADE_LAST_CHECK=$now
+
+  local remote stored
+  remote=$(/root/bin/check-update 2>/dev/null) || return 0
+  [ -n "$remote" ] || return 0
+  # First time we see a version: record it as the baseline; don't upgrade yet.
+  if [ ! -f "$AUTO_UPGRADE_MARKER" ]
+  then
+    echo "$remote" > "$AUTO_UPGRADE_MARKER" 2>/dev/null || true
+    return 0
+  fi
+  stored=$(cat "$AUTO_UPGRADE_MARKER" 2>/dev/null || true)
+  [ "$remote" != "$stored" ] || return 0
+
+  local shortremote="${remote:0:7}"
+  log "Auto-upgrade: new version available ($remote); upgrading and rebooting."
+  /root/bin/send-push-message "${NOTIFICATION_TITLE:-RivianUSB}:" \
+    "Update available (${shortremote}) from the source repo." || true
+  /root/bin/send-push-message "${NOTIFICATION_TITLE:-RivianUSB}:" \
+    "Installing update (${shortremote}) - the Pi will reboot when done." || true
+  # Record the target version first so a failed apply can't cause a reboot loop.
+  echo "$remote" > "$AUTO_UPGRADE_MARKER" 2>/dev/null || true
+  # Launch the upgrade in its own transient unit, detached from this service's
+  # cgroup. Otherwise upgrade_prepare's "systemctl stop rivianusb" tears down the
+  # cgroup this code runs in and kills the upgrade mid-flight, leaving it
+  # half-applied with archiveloop stopped (auto-upgrade would never complete).
+  if command -v systemd-run &> /dev/null
+  then
+    systemd-run --collect --unit=rivianusb-auto-upgrade \
+      /root/bin/setup-rivianusb upgrade \
+      || log "Auto-upgrade: couldn't launch upgrade via systemd-run"
+  else
+    setsid /root/bin/setup-rivianusb upgrade < /dev/null &> /dev/null &
+  fi
+}
+
+function connect_usb_drives_to_host() {
+  log "Connecting usb to host..."
+  /root/bin/enable_gadget.sh
+  log "Connected usb to host."
+  sleep 5
+}
+
+function wait_for_archive_to_be_reachable () {
+  log "Waiting for archive to be reachable..."
+  while true
+  do
+    if archive_is_reachable
+    then
+      log "Archive is reachable."
+      break
+    fi
+    if [ -e /tmp/archive_is_reachable ]
+    then
+      log "Simulating archive is reachable"
+      rm /tmp/archive_is_reachable
+      break
+    fi
+    # Can't upload right now; if we're on battery there's no point staying up.
+    maybe_shutdown_when_idle_on_battery
+    sleep 1
+  done
+}
+
+function retry () {
+  local attempts=0
+  while true
+  do
+    if "$@"
+    then
+      true
+      return
+    fi
+    if [ "$attempts" -ge 10 ]
+    then
+      log "Attempts exhausted."
+      false
+      return
+    fi
+    log "Sleeping before retry ..."
+    /bin/sleep 1
+    attempts=$((attempts + 1))
+    log "Retrying ($attempts) '$*' ..."
+  done
+  false
+  return
+}
+
+function ensure_mountpoint_is_mounted () {
+  local mount_point="$1"
+
+  if findmnt --mountpoint "$mount_point" > /dev/null
+  then
+    log "$mount_point is already mounted."
+  else
+    if timeout 10 mount "$mount_point" >> "$LOG_FILE" 2>&1
+    then
+      log "Mounted $mount_point."
+    else
+      log "Failed to mount $mount_point."
+      return 1
+    fi
+  fi
+}
+
+function ensure_mountpoint_is_mounted_with_retry () {
+  retry ensure_mountpoint_is_mounted "$1"
+}
+
+function ensure_cam_file_is_mounted () {
+  log "Ensuring cam file is mounted..."
+  disconnect_usb_drives_from_host
+  ensure_mountpoint_is_mounted_with_retry "$CAM_MOUNT"
+  log "Ensured cam file is mounted."
+}
+
+function ensure_music_file_is_mounted () {
+  log "Ensuring music backing file is mounted..."
+  disconnect_usb_drives_from_host
+  ensure_mountpoint_is_mounted_with_retry "$MUSIC_MOUNT"
+  log "Ensured music drive is mounted."
+}
+
+function unmount_mount_point () {
+  local mount_point="$1"
+  log "Unmounting $mount_point..."
+  if umount "$mount_point" >> "$LOG_FILE" 2>&1
+  then
+    log "Unmounted $mount_point."
+  else
+    log "Failed to unmount $mount_point, trying lazy unmount."
+    if umount -l "$mount_point" >> "$LOG_FILE" 2>&1
+    then
+      log "lazily unmounted $mount_point"
+    else
+      log "lazy unmount failed"
+    fi
+  fi
+}
+
+function unmount_cam_file () {
+  unmount_mount_point "$CAM_MOUNT"
+}
+
+function unmount_music_file () {
+  unmount_mount_point "$MUSIC_MOUNT"
+}
+
+function wait_for_archive_to_be_unreachable () {
+  log "Waiting for archive to be unreachable..."
+  # If the archive stays reachable (parked at home, or always on the VPN), wake
+  # up after ARCHIVE_POLL_MINUTES and re-archive, so continuously-written footage
+  # -- e.g. Gear Guard while parked -- gets uploaded without waiting for the NAS
+  # to go unreachable (which, parked at home, basically only happens on reboot).
+  # It also lets an upload that was killed by a connection blip resume sooner.
+  # Set ARCHIVE_POLL_MINUTES=0 to disable periodic re-archiving.
+  local -r repoll=$(( ${ARCHIVE_POLL_MINUTES:-15} * 60 ))
+  local waited=0
+  while true
+    do
+      if ! retry archive_is_reachable
+      then
+        log "Archive is unreachable."
+        break
+      fi
+      if [ -e /tmp/archive_is_unreachable ]
+      then
+        log "Simulating archive being unreachable."
+        rm /tmp/archive_is_unreachable
+        break
+      fi
+      if [ "$repoll" -gt 0 ] && [ "$waited" -ge "$repoll" ]
+      then
+        log "Archive still reachable after ${ARCHIVE_POLL_MINUTES:-15} min; re-archiving for new footage."
+        break
+      fi
+      # Uploads are done; if we're now on battery, shut down to conserve charge.
+      maybe_shutdown_when_idle_on_battery
+      # Or, if plugged in and idle here, apply any pending update (then reboots).
+      maybe_auto_upgrade
+      sleep 1
+      waited=$((waited + 1))
+  done
+}
+
+function check_if_usb_gadget_is_mounted () {
+  LUNFILE=/sys/kernel/config/usb_gadget/rivianusb/configs/c.1/mass_storage.0/lun.0/file
+  if [ -n "$(cat /sys/kernel/config/usb_gadget/rivianusb/UDC)" ] &&
+     [ -e "$LUNFILE" ] &&
+     [ -n "$(cat $LUNFILE)" ]
+  then
+    return
+  fi
+
+  log "USB Gadget not mounted. Fixing files and remounting..."
+  disconnect_usb_drives_from_host
+  connect_usb_drives_to_host
+}
+
+function trim_free_space() {
+  local mount_point="$1"
+
+  # Make sure the partition is mounted.
+  if found=$(findmnt -n --mountpoint "$mount_point")
+  then
+    loop=$(echo "$found" | awk '{print $2}')
+    image=$(losetup -l -n --output=BACK-FILE "$loop")
+    log "Trimming free space in $mount_point, which has $(filefrag "$image" | awk '{print $2}') extents"
+    if fstrim "$mount_point" >> "$LOG_FILE" 2>&1
+    then
+      log "Trim complete, image now has $(filefrag "$image" | awk '{print $2}') extents"
+    else
+      log "Trimming free space in $mount_point failed."
+    fi
+  else
+    log "Could not trim free space in $mount_point. Not Mounted."
+  fi
+}
+
+function fix_errors_in_images () {
+  for i in cam music boombox lightshow
+  do
+    img="/backingfiles/${i}_disk.bin"
+    if [ -e "$img" ]
+    then
+      fix_errors_in_image "$img"
+    fi
+  done
+}
+
+function disconnect_usb_drives_from_host () {
+  log "Disconnecting usb from host..."
+  if /root/bin/disable_gadget.sh
+  then
+    fix_errors_in_images
+  fi
+  log "Disconnected usb from host."
+}
+
+function convert_seconds_to_nice_time () {
+  local -r h=$(($1/3600))
+  local -r m=$((($1%3600)/60))
+  local -r s=$(($1%60))
+
+  if [ $h -gt 0 ]
+  then
+    printf "%dh%dm%ds" $h $m $s
+  elif [ $m -gt 0 ]
+  then
+    printf "%dm%ds" $m $s
+  else
+    printf "%ds" $s
+  fi
+}
+
+function filterfile {
+  if [ -x /root/bin/archive-filter ]
+  then
+    /root/bin/archive-filter "$1"
+  fi
+}
+
+function sortfile {
+  touch "$1"
+  sort "$1" > /tmp/sort_tmp.$$
+  mv /tmp/sort_tmp.$$ "$1"
+}
+
+function prunefile {
+  sortfile "$1"
+  sortfile "$2"
+  comm -2 -3 "$1" "$2" > /tmp/prune_tmp.$$
+  mv /tmp/prune_tmp.$$ "$1"
+}
+
+function intersect {
+  sortfile "$1"
+  sortfile "$2"
+  comm -1 -2 "$1" "$2" > /tmp/prune_tmp.$$
+  mv /tmp/prune_tmp.$$ "$1"
+}
+
+function clean_cam_mount {
+
+  local mode="${1:-}"
+
+  if [ "$mode" = "freespace" ]
+  then
+    if [ -e /tmp/last_clean_time ]
+    then
+      read -r -d . last < /tmp/last_clean_time
+      read -r -d . now < /proc/uptime
+      if (( (now - last) < 300 ))
+      then
+        log "skipping cleaning cam mount"
+        return
+      fi
+    fi
+    cat /proc/uptime > /tmp/last_clean_time
+  fi
+
+  log "cleaning cam mount"
+  ensure_cam_file_is_mounted
+
+  # Delete the files that fsck "recovered". These are generally files
+  # that were deleted previously by the car or rivianusb
+  find "${CAM_MOUNT}" \( \( -type f -name FSCK\*.REC \) -o \( -type f -name "*~[0-9].MP4" \) \) -print0 | xargs -0 rm -rf
+
+  # Delete short recordings
+  (cd "${CAM_MOUNT}"; find . -type f -name \*.mp4 -size -100000c -printf '%P\n' ) | xargs rm -rf
+
+  if [ "$mode" = "freespace" ]
+  then
+    # Remove files, oldest first, until there is at least 20GB of free space
+ 
+    local -a camdiropt=()
+    local camdir
+    for camdir in $CAM_DIRS
+    do
+      camdiropt+=( -o -path "./$camdir/*" )
+    done
+    (cd "${CAM_MOUNT}"; find . -type f \( -false "${camdiropt[@]}" \) -printf '%P\0') > /tmp/rmcandidates.txt
+    if [ -s /tmp/rmcandidates.txt ]
+    then
+      (cd "${CAM_MOUNT}"; xargs -a /tmp/rmcandidates.txt -0 ls -cr1) > /tmp/rmcandidatesbytime.txt
+    else
+      true > /tmp/rmcandidatesbytime.txt
+    fi
+ 
+    local freespace
+    while read -r line
+    do
+      freespace=$(eval "$(stat --file-system --format="echo \$((%f*%S))" "${CAM_MOUNT}/.")")
+      if ((freespace > 20000000000))
+      then
+        break;
+      fi
+      rm "${CAM_MOUNT}/$line"
+    done < /tmp/rmcandidatesbytime.txt
+  fi
+
+  # delete subdirectories that are now empty (keep the top-level camera folders)
+  for camdir in $CAM_DIRS
+  do
+    find "$CAM_MOUNT/$camdir" -mindepth 1 -type d -empty -delete 2>/dev/null || true
+  done
+
+  # Trim the camera archive to reduce the number of blocks in the snapshot.
+  trim_free_space "$CAM_MOUNT"
+
+  unmount_cam_file
+
+  log "done cleaning cam mount"
+}
+
+# Directory structure the Rivian uses on the USB drive:
+#   GearGuardVideo/           parked security footage
+#   RoadCam/DriveStream/      continuous dashcam (large; not archived by default)
+#   RoadCam/SaveClips/        saved dashcam events
+#   IncidentCam/              collision/incident footage
+# All of it is mirrored into $CAM_MIRROR_DIR by make_snapshot; everything except
+# RoadCam/DriveStream is archived by default (see ARCHIVE_DRIVESTREAM).
+function archive_gearguard_clips () {
+  log "Checking for new clips..."
+
+  local -r overlaylower="$CAM_MIRROR_DIR"
+  local -r overlayupper=/tmp/cam/upper
+  local -r overlaywork=/tmp/cam/work
+  local -r overlaymerged=/tmp/cam/merged
+
+  mkdir -p "$overlaylower"
+
+  rm -rf "$overlayupper" "$overlaywork" "$overlaymerged"
+  mkdir -p "$overlayupper" "$overlaywork" "$overlaymerged"
+
+  mount -t overlay overlay -o "lowerdir=$overlaylower,upperdir=$overlayupper,workdir=$overlaywork" "$overlaymerged"
+
+  # Build list of the files to be archived.
+  local -r gearguardlist=/tmp/gearguard_files
+  local -r gearguardlist_archived=/tmp/gearguard_files_archived
+  local -r gearguardlist_previously_archived=/mutable/gearguard_files_archived
+  local -r ignorelist=/tmp/ignore_files
+
+  # Find files by name only. Don't follow the symlinks yet, since that
+  # would cause all snapshots to be mounted. Archive every clip the car wrote,
+  # except the continuous RoadCam/DriveStream unless ARCHIVE_DRIVESTREAM=true.
+  local -a drivestreamopt=()
+  if [ "${ARCHIVE_DRIVESTREAM}" != "true" ]
+  then
+    drivestreamopt=( ! -path './RoadCam/DriveStream/*' )
+  fi
+  (cd "$overlaylower"; find . -type l "${drivestreamopt[@]}" -fprintf "$gearguardlist" '%P\n')
+
+  # Copy lists of previously-archived files from /mutable
+  if [ -r "${gearguardlist_previously_archived}" ]
+  then
+    cp "${gearguardlist_previously_archived}" "${gearguardlist_archived}"
+  fi
+
+  # Remove files that no longer exist in snapshots from the
+  # "previously archived" list, so the list doesn't keep growing.
+  intersect "${gearguardlist_archived}" "${gearguardlist}"
+
+  # Remove previously-archived files from the archive candidate list
+  prunefile "${gearguardlist}" "${gearguardlist_archived}"
+
+  # ${gearguardlist} is now a list of files that haven't been archived yet.
+  # Remove short recordings from this list. This requires following the
+  # links and looking at the files themselves.
+  if [ -s "${gearguardlist}" ]
+  then
+    (cd "$overlaymerged"; xargs -a "${gearguardlist}" echo "find -L" | while read -r line
+        do
+          eval "$line \( -name \*.mp4 -a -size -100000c -printf '%p\n' \)"
+        done) > ${ignorelist}
+  else
+    true > "${ignorelist}"
+  fi
+
+  # remove the short files from the list of files to be archived
+  prunefile "${gearguardlist}" "${ignorelist}"
+
+  # apply custom removals/additions
+  filterfile "${gearguardlist}"
+
+  local -r clip_count=$(wc -l < "$gearguardlist")
+  local -r ignore_count=$(wc -l < "$ignorelist")
+  local -r total_count=$clip_count
+
+  # Count the distinct event folders (the immediate subdirectories of
+  # GearGuardvideo that contain the clips).
+  local -r event_count=$(sed 's#/[^/]\+$##' < "$gearguardlist" | sort -u | grep -c . || true)
+
+  log "There are $event_count event folder(s) with $clip_count file(s) to move." \
+      " $ignore_count short recording(s) will be skipped."
+
+  local archive_success=true
+  if [[ "$total_count" -gt 0 ]]
+  then
+    log "Starting recording archiving"
+    local -r start_ts=$(date --utc --date "now" +%s)
+
+    # total size of the upload, so the notification conveys how big it is
+    local -r total_bytes=$( (cd "$overlaymerged"; tr '\n' '\0' < "$gearguardlist" | du -cL --files0-from=- -b 2>/dev/null | tail -1 | cut -f1) )
+    local total_human=""
+    if [[ "${total_bytes:-0}" =~ ^[0-9]+$ ]] && [ "${total_bytes:-0}" -gt 0 ]
+    then
+      total_human=" ($(numfmt --to=iec --suffix=B "$total_bytes" 2>/dev/null || echo "${total_bytes}B"))"
+    fi
+    local message="Archiving $clip_count file(s)${total_human}"
+    if [[ $event_count -gt 0 ]]
+    then
+      message+=" including $event_count event folder(s)"
+    fi
+    message+=" starting at $(date)"
+    /root/bin/send-push-message "$NOTIFICATION_TITLE:" "$message" start || log "failed to send push message"
+
+    # setup trigger files. Rivian has no clip-type split, so only the
+    # "any clip changed" trigger is supported (e.g. for downstream processors).
+    local -r triggerdir=/tmp/triggers
+    local -r triggerlist=/tmp/triggers.txt
+    rm -rf "${triggerdir}"
+    mkdir -p "${triggerdir}"
+    true > "${triggerlist}"
+    if [ -n "${TRIGGER_FILE_ANY+x}" ]
+    then
+      touch "${triggerdir}/${TRIGGER_FILE_ANY}"
+      echo "${TRIGGER_FILE_ANY}" >> "${triggerlist}"
+    fi
+
+    upload_progress_monitor &
+    local -r progress_monitor_pid=$!
+    if /root/bin/archive-clips.sh "$overlaymerged" "${gearguardlist}" "${triggerdir}" "${triggerlist}"
+    then
+      message="Archiving completed successfully. "
+    else
+      message="Error during archiving. "
+      archive_success=false
+      # Surface the actual rsync failure so the notification is useful instead of
+      # a bare "Error during archiving".
+      if [ -s /tmp/archive-error.log ]
+      then
+        local reason
+        reason=$(grep -aiE "rsync error|rsync:|connection dead|timed out|no space left|permission denied|host is down|unreachable|cannot|failed" /tmp/archive-error.log \
+                 | tail -1 | tr -d '\r' | cut -c1-160)
+        [ -n "${reason:-}" ] && message+="Reason: ${reason}. "
+      fi
+    fi
+    kill "$progress_monitor_pid" 2>/dev/null || true
+
+    local -i clips_archived=0
+
+    while read -r line
+    do
+      if [[ ! -L "$overlaymerged/$line" ]]
+      then
+        clips_archived=$((clips_archived + 1))
+        echo "$line" >> "${gearguardlist_archived}"
+      fi
+    done < ${gearguardlist}
+
+    # copy the list of archived files back to /mutable if it has changed
+    if ! diff -q -N "${gearguardlist_archived}" "${gearguardlist_previously_archived}" > /dev/null
+    then
+        cp "${gearguardlist_archived}" "${gearguardlist_previously_archived}.new"
+        mv "${gearguardlist_previously_archived}.new" "${gearguardlist_previously_archived}"
+    fi
+
+    message+="Archived ${clips_archived} file(s)"
+    local -r end_ts=$(date --utc --date "now" +%s)
+    local -r delta=$((end_ts - start_ts))
+    message+=" in $(convert_seconds_to_nice_time $delta)"
+    /root/bin/send-push-message "$NOTIFICATION_TITLE:" "${message}" finish
+
+    if [ -e /tmp/archive-error.log ]
+    then
+      cat /tmp/archive-error.log >> ${LOG_FILE}
+      rm /tmp/archive-error.log
+    fi
+  fi
+
+  # overlayfs behavior is undefined if the lower is changed while the overlay is active, so umount first
+  umount "$overlaymerged"
+
+  if archive_is_reachable
+  then
+    if [ "$archive_success" = "true" ]
+    then
+      clean_cam_mount freespace
+    else
+      log "Skipping cleaning step after archive error"
+    fi
+  else
+    log "Archive not reachable, assuming user drove away, skipping cleaning step"
+  fi
+}
+
+function copy_music_files () {
+  log "Starting music sync..."
+
+  ensure_music_file_is_mounted
+
+  /root/bin/copy-music.sh
+
+  # Trim the empty space from the music archive.
+  trim_free_space "$MUSIC_MOUNT"
+
+  unmount_music_file
+}
+
+# --- Media sync: NAS -> emulated drive -------------------------------------
+# Push read-only media (Movies/Music/Pictures) from the NAS onto the drive the
+# Rivian sees, so you can manage playback media from the NAS. This is the
+# "download" half of the two-way flow (footage still goes drive -> NAS).
+# Runs during the archive window: the gadget is disconnected and the cam image
+# is mounted RW, so it's safe to write into it. Gated by MEDIA_SYNC_ENABLED.
+#   MEDIA_SOURCE       NAS folder to sync from (default: $ARCHIVE_MOUNT/media)
+#   MEDIA_SYNC_DIRS    which subfolders (default: "Movies Music Pictures")
+#   MEDIA_SYNC_DELETE  true = mirror (remove drive files gone from the NAS)
+function sync_media_to_drive () {
+  [ "${MEDIA_SYNC_ENABLED:-false}" = "true" ] || return 0
+  has_cam_disk || return 0
+  local src="${MEDIA_SOURCE:-${ARCHIVE_MOUNT}/media}"
+  if [ ! -d "$src" ]
+  then
+    log "Media sync: source '$src' not present (create it on the NAS); skipping."
+    return 0
+  fi
+
+  log "Syncing media from NAS ($src) to the drive..."
+  ensure_cam_file_is_mounted        # disconnects gadget + mounts $CAM_MOUNT RW
+
+  local delopt=""
+  [ "${MEDIA_SYNC_DELETE:-false}" = "true" ] && delopt="--delete"
+
+  local d
+  for d in ${MEDIA_SYNC_DIRS:-Movies Music Pictures}
+  do
+    mkdir -p "${CAM_MOUNT}/${d}"     # keep the folder present even when empty
+    if [ -d "${src}/${d}" ]
+    then
+      # -rt + --modify-window=2 suits FAT32's 2s timestamp resolution.
+      if rsync -rt --modify-window=2 $delopt "${src}/${d}/" "${CAM_MOUNT}/${d}/" >> "$LOG_FILE" 2>&1
+      then
+        log "Media sync: ${d} up to date."
+      else
+        log "Media sync: ${d} failed."
+      fi
+    fi
+  done
+
+  sync
+  unmount_cam_file
+}
+
+function has_cam_disk () {
+  [ -f /backingfiles/cam_disk.bin ]
+}
+
+function archive_clips () {
+  log "Archiving..."
+
+  if ! /root/bin/connect-archive.sh
+  then
+    log "Couldn't connect archive, skipping archive step."
+    return
+  fi
+
+  # Mark an archive as in progress so the battery watchdog won't shut down
+  # mid-upload while on battery.
+  touch /tmp/archive-in-progress
+
+  if ! has_cam_disk
+  then
+    log "Skipping archiving (no cam disk)"
+  elif archive_gearguard_clips
+  then
+    log "Finished archiving."
+  else
+    log "Archiving failed."
+  fi
+
+  if timeout 5 [ -d "${MUSIC_ARCHIVE_MOUNT:-}" -a -d "$MUSIC_MOUNT" ]
+  then
+    log "Copying music..."
+    if copy_music_files
+    then
+      log "Finished copying music."
+    else
+      log "Copying music failed."
+    fi
+  else
+    log "Music archive not configured or unreachable"
+  fi
+
+  sync_media_to_drive
+
+  touch /tmp/flag_post_archive  #Set post-archive flag for optional temperature logging
+  /root/bin/disconnect-archive.sh
+  rm -f /tmp/archive-in-progress
+}
+
+function slowblink () {
+  echo timer > "$STATUSLED/trigger" || return 0
+  echo 900 > "$STATUSLED/delay_off"
+  echo 100 > "$STATUSLED/delay_on"
+}
+
+function fastblink () {
+  echo timer > "$STATUSLED/trigger" || return 0
+  echo 150 > "$STATUSLED/delay_off"
+  echo 50 > "$STATUSLED/delay_on"
+}
+
+
+function doubleblink () {
+  echo heartbeat > "$STATUSLED/trigger" || return 0
+  echo 0 > "$STATUSLED/invert"
+}
+
+function set_time () {
+  log "Trying to set time..."
+  local -r uptime_start=$(awk '{print $1}' /proc/uptime)
+  local -r clocktime_start=$(date +%s.%N)
+  for _ in {1..5}
+  do
+    if sntp -S time.google.com || ntpdig -S time.google.com || sntp -S 129.6.15.28 || ntpdig -S 129.6.15.28 #(time-a-g.nist.gov)
+    then
+      local -r uptime_end=$(awk '{print $1}' /proc/uptime)
+      local -r clocktime_end=$(date +%s.%N)
+      log "$(awk "BEGIN {printf \"Time adjusted by %f seconds after %f seconds\", $clocktime_end-$clocktime_start, $uptime_end-$uptime_start}")"
+      return
+    fi
+    log "ntpdig failed, retrying..."
+    sleep 2
+  done
+  log "Failed to set time"
+}
+
+function snapshotloop {
+  echo -n snapshotloop > /proc/self/comm
+  while true
+  do
+    sleep "${SNAPSHOT_INTERVAL:-3480}"
+    /root/bin/waitforidle || true
+    /root/bin/make_snapshot.sh
+  done
+}
+
+function freespacemanager {
+  echo -n freespacemanager > /proc/self/comm
+  # 10G
+  local reserve=10737418240
+  local threepctoftotalspace
+  threepctoftotalspace=$(eval "$(stat --file-system --format="echo \$((%b*%S/33))" /backingfiles/cam_disk.bin)")
+  reserve=$((reserve+threepctoftotalspace))
+
+  while true
+  do
+    local freespace
+    freespace=$(eval "$(stat --file-system --format="echo \$((%f*%S))" /backingfiles/cam_disk.bin)")
+    if [ "$freespace" -lt "$reserve" ]
+    then
+      /root/bin/manage_free_space.sh "$reserve" || sleep 30
+    fi
+    sleep 30
+  done
+}
+
+function logrotator {
+  echo -n logrotator > /proc/self/comm
+  while true
+  do
+    if [ -s /var/log/nginx/access.log ]
+    then
+      mv -f /var/log/nginx/access.log /var/log/nginx/access.log.prev || true
+    fi
+    if [ -s /var/log/nginx/error.log ]
+    then
+      mv -f /var/log/nginx/error.log /var/log/nginx/error.log.prev || true
+    fi
+    if [ -e /var/run/nginx.pid ]
+    then
+      kill -USR1 "$(cat /var/run/nginx.pid)"
+    fi
+    sleep 1800
+  done
+}
+
+function wifichecker {
+  echo -n wifichecker > /proc/self/comm
+  dmesg -w | {
+    while TMOUT=1 read -r line
+    do
+      true
+    done
+    wifi=working
+    while read -r line
+    do
+      case $line in
+        *"failed to enable fw supplicant")
+          if [ "$wifi" = "working" ]
+          then
+            wifi="notworking"
+          else
+            log "restarting wifi because of: $line"
+            modprobe -r brcmfmac cfg80211 brcmutil || true
+            modprobe brcmfmac || true
+            while TMOUT=1 read -r line
+            do
+              true
+            done
+            wifi="working"
+          fi
+          ;;
+        *)
+          wifi=working
+          ;;
+      esac
+    done
+  }
+}
+
+function set_sys_param() {
+  local -r parampath="$1"
+  local -r var="$2"
+  local -r defaultval="$3"
+
+  local -r val=${!var:-$defaultval}
+  if [[ ${val} = "default" ]]
+  then
+    log "not setting $parampath"
+  else
+    echo "$val" > "$parampath" || true
+  fi
+}
+
+export -f ensure_mountpoint_is_mounted
+export -f retry
+export -f ensure_mountpoint_is_mounted_with_retry
+export -f log
+
+echo "==============================================" >> "$LOG_FILE"
+log "Starting archiveloop at $(awk '{print $1}' /proc/uptime) seconds uptime..."
+
+# If we just rebooted from a successful auto-upgrade, announce completion.
+# (send-push-message retries, so it still lands once WiFi comes up post-boot.)
+if [ -f /mutable/.rivianusb-upgrade-done ]
+then
+  rm -f /mutable/.rivianusb-upgrade-done
+  upgradedver=$(cat "$AUTO_UPGRADE_MARKER" 2>/dev/null || true)
+  /root/bin/send-push-message "${NOTIFICATION_TITLE:-RivianUSB}:" \
+    "Update complete - now running ${upgradedver:0:7}." || true
+fi
+
+set_sys_param /proc/sys/vm/dirty_background_bytes DIRTY_BACKGROUND_BYTES 65536
+set_sys_param /proc/sys/vm/dirty_ratio DIRTY_RATIO 80
+set_sys_param /sys/devices/system/cpu/cpufreq/policy0/scaling_governor CPU_GOVERNOR conservative
+
+/root/bin/temperature_monitor &
+[ -x /root/bin/battery-watchdog ] && /root/bin/battery-watchdog &
+
+if has_cam_disk
+then
+  snapshotloop &
+  freespacemanager &
+fi
+logrotator &
+wifichecker &
+
+fix_errors_in_images
+# always remove files that fsck recoverd
+clean_cam_mount boot
+
+if has_cam_disk
+then
+  # don't need another fsck because fix_errors_in_images already did that
+  /root/bin/make_snapshot.sh nofsck
+fi
+
+connect_usb_drives_to_host
+
+if archive_is_reachable
+then
+  fastblink
+
+  set_time
+
+
+  archive_clips
+
+
+  doubleblink
+
+  connect_usb_drives_to_host
+
+  wait_for_archive_to_be_unreachable
+fi
+
+while true
+do
+  slowblink
+
+  wait_for_archive_to_be_reachable
+
+  fastblink
+
+  set_time
+
+
+  sleep "${ARCHIVE_DELAY:-20}"
+
+  # take a snapshot before archive_clips starts deleting files
+  if has_cam_disk
+  then
+    /root/bin/make_snapshot.sh
+  fi
+
+  archive_clips
+
+
+  doubleblink
+
+  connect_usb_drives_to_host
+
+  wait_for_archive_to_be_unreachable
+
+  check_if_usb_gadget_is_mounted
+done

@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+# Read UPS state for a Geekworm X1200 (and similar MAX17040 + PLD-pin HATs):
+#   - battery voltage & percentage from the fuel gauge on I2C 0x36
+#   - AC/adapter power state from the power-loss pin (BCM GPIO6)
+# Prints one line: "<percent> <voltage> <ac>"  where ac = 1 (AC present),
+# 0 (on battery), or -1 (unknown). Exits non-zero if the gauge can't be read.
+import sys, struct
+
+percent = None
+voltage = None
+
+try:
+    import smbus
+except ImportError:
+    try:
+        import smbus2 as smbus
+    except ImportError:
+        smbus = None
+
+if smbus is not None:
+    try:
+        bus = smbus.SMBus(int(sys.argv[1]) if len(sys.argv) > 1 else 1)
+
+        def _rd(reg):
+            raw = bus.read_word_data(0x36, reg)              # little-endian on the wire
+            return struct.unpack("<H", struct.pack(">H", raw))[0]  # gauge is big-endian
+
+        voltage = _rd(0x02) * 1.25 / 1000 / 16               # VCELL
+        percent = max(0.0, min(100.0, _rd(0x04) / 256.0))    # SOC
+    except Exception as e:
+        sys.stderr.write("battery read failed: %s\n" % e)
+
+if percent is None:
+    sys.exit(1)
+
+# AC/adapter power state via the X1200 power-loss pin (BCM GPIO6).
+# On Debian trixie this uses the gpiod v2 API; ACTIVE (high) = adapter present.
+ac = -1
+try:
+    import gpiod
+    with gpiod.request_lines(
+        "/dev/gpiochip0",
+        consumer="rivianusb-pld",
+        config={6: gpiod.LineSettings(direction=gpiod.line.Direction.INPUT)},
+    ) as req:
+        ac = 1 if req.get_values()[0] == gpiod.line.Value.ACTIVE else 0
+except Exception:
+    ac = -1
+
+print("%d %.2f %d" % (round(percent), voltage, ac))

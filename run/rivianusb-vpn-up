@@ -1,0 +1,88 @@
+#!/bin/bash
+# Bring up the WireGuard tunnel ONLY when the NAS isn't directly reachable --
+# i.e. when away from home (on the car hotspot). Rationale:
+#   * Home: the NAS is on the LAN, so upload directly -- and the VPN can't
+#     handshake from inside the LAN anyway (e.g. with split-horizon DNS), while a full-tunnel route would black-hole the NAS.
+#   * Away: the NAS is only reachable through the tunnel, so bring it up.
+# So:  home -> no VPN, NAS direct;  away -> VPN up, NAS via tunnel.
+#
+# On a successful handshake it sends a "Connected to VPN" push. If it can't
+# handshake within a few seconds (e.g. the port-forward isn't set up), it tears
+# the tunnel back down -- otherwise a full-tunnel route with no peer would
+# black-hole all connectivity -- and pushes a failure note instead.
+#
+# Run by rivianusb-vpn.service at boot and by the NM dispatcher on link-up.
+#
+# Note: on this read-only-root appliance a "DNS =" line in wg0.conf makes
+# wg-quick try to rewrite /etc/resolv.conf (needs resolvconf); the NAS is reached
+# by IP so DNS via the tunnel isn't required -- drop that line if bring-up fails.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+CONF=/root/rivianusb_setup_variables.conf
+if [ -r "$CONF" ]
+then
+  set -a
+  # shellcheck disable=SC1090
+  . "$CONF" 2>/dev/null
+  set +a
+fi
+
+# send-push-message calls log(); provide it (and export for that child).
+log() { logger -t rivianusb-vpn -- "$*"; }
+export -f log
+
+# /etc/wireguard/wg0.conf is a symlink into /mutable/wireguard/; present only once
+# a config has actually been dropped in.
+[ -f /etc/wireguard/wg0.conf ] || exit 0
+command -v wg-quick >/dev/null 2>&1 || exit 0
+
+NAS_IP="${ARCHIVE_SERVER:-}"
+[ -n "$NAS_IP" ] || exit 0
+already_up() { ip link show wg0 >/dev/null 2>&1; }
+
+if ping -c1 -W2 "$NAS_IP" >/dev/null 2>&1
+then
+  # Reachable directly -> we're home. Make sure the VPN is DOWN so it doesn't
+  # black-hole the direct route.
+  if already_up
+  then
+    wg-quick down wg0 2>/dev/null && log "NAS reachable directly; took VPN down"
+  fi
+  exit 0
+fi
+
+# NAS not directly reachable -> we're away. Bring the tunnel up.
+already_up && exit 0
+if ! wg-quick up wg0
+then
+  log "wg-quick up wg0 failed (if it's resolv.conf, drop the DNS line from wg0.conf)"
+  exit 0
+fi
+log "wg0 up (away); waiting for handshake"
+
+# Wait up to ~15s for a handshake.
+hs=0
+for _ in $(seq 1 15)
+do
+  hs=$(wg show wg0 latest-handshakes 2>/dev/null | awk 'NR==1{print $2}')
+  [ -n "$hs" ] && [ "$hs" != "0" ] && break
+  sleep 1
+done
+
+if [ -n "$hs" ] && [ "$hs" != "0" ]
+then
+  vpnip=$(ip -4 -o addr show wg0 2>/dev/null | awk '{print $4}' | head -1)
+  log "VPN handshake OK (${vpnip:-wg0})"
+  /root/bin/send-push-message "${NOTIFICATION_TITLE:-RivianUSB}" \
+    "Connected to VPN — tunnel up (${vpnip:-wg0}), NAS now reachable" \
+    || log "VPN push failed"
+else
+  # No handshake -> full tunnel is black-holing everything. Take it back down so
+  # we keep connectivity (and so this push can actually leave), then report.
+  wg-quick down wg0 2>/dev/null
+  log "VPN up but no handshake; took it down to preserve connectivity"
+  /root/bin/send-push-message "${NOTIFICATION_TITLE:-RivianUSB}" \
+    "VPN failed to connect (no handshake) — check the WireGuard port-forward/endpoint" \
+    || log "VPN push failed"
+fi
+exit 0

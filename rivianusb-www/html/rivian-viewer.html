@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RivianUSB Viewer</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: #1e1e1e; color: #eee;
+    font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+  #app { display: flex; flex-direction: column; height: 100%; }
+  header { display: flex; gap: 10px; align-items: center; padding: 8px 12px;
+    background: #2a2a2a; border-bottom: 1px solid #000; flex-wrap: wrap; }
+  header label { font-size: 13px; color: #aaa; }
+  select { background: #3a3a3a; color: #eee; border: 1px solid #555; border-radius: 4px;
+    padding: 6px 8px; font-size: 14px; max-width: 60vw; }
+  .grid { flex: 1; display: grid; grid-template-columns: 1fr 1fr; grid-template-rows: 1fr 1fr;
+    gap: 4px; padding: 4px; min-height: 0; background: #111; }
+  .cell { position: relative; background: #000; overflow: hidden; display: flex;
+    align-items: center; justify-content: center; }
+  .cell video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+  .cell .camlabel { position: absolute; top: 6px; left: 8px; font-size: 12px;
+    background: rgba(0,0,0,.55); padding: 2px 6px; border-radius: 3px; color: #ddd; }
+  .cell .nosig { position: absolute; color: #666; font-size: 13px; }
+  footer { display: flex; gap: 12px; align-items: center; padding: 8px 12px;
+    background: #2a2a2a; border-top: 1px solid #000; flex-wrap: wrap; }
+  button { background: #3a3a3a; color: #eee; border: 1px solid #555; border-radius: 4px;
+    padding: 8px 12px; font-size: 14px; cursor: pointer; }
+  button:hover:not(:disabled) { background: #484848; }
+  button:disabled { opacity: .4; cursor: default; }
+  #seginfo, #eventinfo { font-size: 13px; color: #bbb; }
+  #status { color: #888; padding: 20px; }
+</style>
+</head>
+<body>
+<div id="app">
+  <header>
+    <label for="eventsel">Recording:</label>
+    <select id="eventsel"></select>
+    <span id="eventinfo"></span>
+  </header>
+  <div class="grid" id="grid">
+    <div class="cell"><span class="camlabel">Front</span><span class="nosig">—</span><video id="v_frontCenter" muted playsinline disableRemotePlayback></video></div>
+    <div class="cell"><span class="camlabel">Rear</span><span class="nosig">—</span><video id="v_rearCenter" muted playsinline disableRemotePlayback></video></div>
+    <div class="cell"><span class="camlabel">Left</span><span class="nosig">—</span><video id="v_sideLeft" muted playsinline disableRemotePlayback></video></div>
+    <div class="cell"><span class="camlabel">Right</span><span class="nosig">—</span><video id="v_sideRight" muted playsinline disableRemotePlayback></video></div>
+  </div>
+  <footer>
+    <button id="prevbtn" title="Previous segment">⏮</button>
+    <button id="playbtn">▶ Play</button>
+    <button id="nextbtn" title="Next segment">⏭</button>
+    <span id="seginfo"></span>
+    <span id="status"></span>
+  </footer>
+</div>
+
+<script>
+"use strict";
+
+// The four Rivian cameras, mapped to the grid <video> elements.
+const CAMERAS = ["frontCenter", "rearCenter", "sideLeft", "sideRight"];
+const vids = {};
+CAMERAS.forEach(c => vids[c] = document.getElementById("v_" + c));
+
+// model: events = [{ key, category, drive, label, ts, segments: Map(seg -> {cam:url}) }]
+let events = [];
+let current = null;      // current event object
+let segKeys = [];        // sorted segment keys for current event
+let segIdx = 0;
+let playing = false;
+
+const eventsel = document.getElementById("eventsel");
+const eventinfo = document.getElementById("eventinfo");
+const seginfo = document.getElementById("seginfo");
+const statusEl = document.getElementById("status");
+const playbtn = document.getElementById("playbtn");
+
+// Files are served (via the cttseraser fuse mount) under /GearGuardvideo/.
+const URLBASE = "GearGuardvideo/";
+
+function prettyDrive(name) {
+  // Rivian drive/event folders are MM_DD_YY_HHMMSS, e.g. 08_24_26_174337
+  const m = name.match(/^(\d{2})_(\d{2})_(\d{2})_(\d{2})(\d{2})(\d{2})/);
+  if (!m) return name;
+  const [, mo, d, y, h, mi, s] = m;
+  const dt = new Date(2000 + (+y), (+mo) - 1, +d, +h, +mi, +s);
+  if (isNaN(dt)) return name;
+  return dt.toLocaleString([], { year: "numeric", month: "short", day: "numeric",
+    hour: "2-digit", minute: "2-digit", second: "2-digit" });
+}
+
+function categoryLabel(cat) {
+  const map = {
+    "RoadCam/DriveStream": "Drive Cam",
+    "RoadCam/SaveClips": "Saved Clips",
+    "GearGuardVideo": "Gear Guard",
+    "GearGuardVideo/Incidents": "Gear Guard",
+    "IncidentCam": "Incidents",
+  };
+  return map[cat] || cat;
+}
+
+// Parse "<drive>_<camera>_<seg>.mp4" -> {camera, seg}. Falls back gracefully.
+function parseFile(fname) {
+  const base = fname.replace(/\.mp4$/i, "");
+  let camera = null;
+  for (const c of CAMERAS) {
+    if (base.includes("_" + c + "_") || base.endsWith("_" + c)) { camera = c; break; }
+  }
+  const segm = base.match(/_(\d{1,4})$/);
+  const seg = segm ? segm[1] : "001";
+  return { camera: camera || "frontCenter", seg };
+}
+
+// Rivian event timestamps look like MM_DD_YY_HHMMSS, e.g. 08_24_26_174337.
+const TS_RE = /(\d{2}_\d{2}_\d{2}_\d{6})/;        // anywhere (used on filenames)
+const TS_FOLDER_RE = /^\d{2}_\d{2}_\d{2}_\d{6}/;  // a folder named for an event
+
+function buildModel(text) {
+  const byKey = {};
+  for (const line of text.split("\n")) {
+    const l = line.trim();
+    if (!l || !/\.mp4$/i.test(l)) continue;
+    if (l.includes("~")) continue; // skip fsck-recovered files
+
+    const parts = l.split("/");
+    if (parts.length < 2) continue;              // need at least a folder + file
+    const file = parts[parts.length - 1];
+    const parent = parts[parts.length - 2];
+
+    // Two on-disk layouts the Rivian uses:
+    //   folder-based (RoadCam):  Cat/.../<TS-folder>/<file>      -> event = the folder
+    //   flat (IncidentCam):      Cat/.../<file with TS in name>  -> event = filename TS
+    let ts, category;
+    if (TS_FOLDER_RE.test(parent)) {
+      ts = parent;
+      category = parts.slice(0, parts.length - 2).join("/");
+    } else {
+      const m = file.match(TS_RE);
+      ts = m ? m[1] : file.replace(/\.mp4$/i, "");
+      category = parts.slice(0, parts.length - 1).join("/");
+    }
+    // Fold transcoded copies into their parent category so an event isn't listed
+    // twice; the transcoded (browser-friendly) clip then wins per camera.
+    category = category.replace(/\/TranscodedVideos$/, "");
+    if (!category) category = parent || "Recordings";
+
+    const key = category + "|" + ts;
+    if (!byKey[key]) {
+      byKey[key] = { key, category, drive: ts,
+        label: categoryLabel(category) + " — " + prettyDrive(ts),
+        ts, segments: {} };
+    }
+    const { camera, seg } = parseFile(file);
+    if (!byKey[key].segments[seg]) byKey[key].segments[seg] = {};
+    byKey[key].segments[seg][camera] = URLBASE + l;
+  }
+  events = Object.values(byKey).sort((a, b) => (a.ts < b.ts ? 1 : -1)); // newest first
+}
+
+// Preferred display order for the category groups, and the ones that should
+// always appear in the dropdown even when they have no recordings yet.
+const GROUP_ORDER = ["Drive Cam", "Saved Clips", "Gear Guard", "Incidents"];
+const ALWAYS_SHOW = ["Gear Guard", "Incidents"];
+
+function populateSelect() {
+  eventsel.innerHTML = "";
+  eventsel.disabled = false;
+
+  // group events by category label (the part before " — ")
+  const groups = {};
+  for (const ev of events) {
+    (groups[ev.label.split(" — ")[0]] ||= []).push(ev);
+  }
+  // ensure the always-show categories are present even when empty
+  for (const g of ALWAYS_SHOW) if (!groups[g]) groups[g] = [];
+
+  // known groups first (GROUP_ORDER), then any others alphabetically
+  const names = Object.keys(groups).sort((a, b) => {
+    const ia = GROUP_ORDER.indexOf(a), ib = GROUP_ORDER.indexOf(b);
+    return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib) || a.localeCompare(b);
+  });
+
+  for (const gname of names) {
+    const og = document.createElement("optgroup");
+    og.label = gname;
+    if (groups[gname].length === 0) {
+      const o = document.createElement("option");
+      o.textContent = "(no recordings yet)";
+      o.disabled = true;                 // shown but not selectable
+      og.appendChild(o);
+    } else {
+      for (const ev of groups[gname]) {
+        const o = document.createElement("option");
+        o.value = ev.key;
+        o.textContent = prettyDrive(ev.drive);
+        og.appendChild(o);
+      }
+    }
+    eventsel.appendChild(og);
+  }
+}
+
+function selectEvent(key) {
+  current = events.find(e => e.key === key);
+  if (!current) return;
+  segKeys = Object.keys(current.segments).sort();
+  segIdx = 0;
+  eventinfo.textContent = categoryLabel(current.category) + " · " + segKeys.length + " segment(s)";
+  loadSegment(0, false);
+}
+
+function loadSegment(idx, autoplay) {
+  if (!current || idx < 0 || idx >= segKeys.length) return;
+  segIdx = idx;
+  const seg = current.segments[segKeys[idx]];
+  CAMERAS.forEach(cam => {
+    const v = vids[cam];
+    const cell = v.parentElement;
+    const nosig = cell.querySelector(".nosig");
+    if (seg[cam]) {
+      v.src = seg[cam];
+      v.style.display = "";
+      nosig.style.display = "none";
+      v.load();
+    } else {
+      v.removeAttribute("src");
+      v.load();
+      v.style.display = "none";
+      nosig.style.display = "";
+    }
+  });
+  seginfo.textContent = "Segment " + (idx + 1) + " / " + segKeys.length;
+  document.getElementById("prevbtn").disabled = (idx === 0);
+  document.getElementById("nextbtn").disabled = (idx === segKeys.length - 1);
+  if (autoplay) play(); else pause();
+}
+
+function forEachActive(fn) {
+  CAMERAS.forEach(cam => { if (vids[cam].getAttribute("src")) fn(vids[cam]); });
+}
+
+function play() {
+  playing = true;
+  playbtn.textContent = "⏸ Pause";
+  forEachActive(v => { v.currentTime = v.currentTime || 0; v.play().catch(() => {}); });
+}
+function pause() {
+  playing = false;
+  playbtn.textContent = "▶ Play";
+  forEachActive(v => v.pause());
+}
+
+// Use the front camera (or first active) as the timing master for auto-advance.
+function masterVideo() {
+  if (vids.frontCenter.getAttribute("src")) return vids.frontCenter;
+  return CAMERAS.map(c => vids[c]).find(v => v.getAttribute("src")) || null;
+}
+
+CAMERAS.forEach(cam => {
+  vids[cam].addEventListener("ended", () => {
+    if (vids[cam] !== masterVideo()) return;
+    if (segIdx < segKeys.length - 1) loadSegment(segIdx + 1, true);
+    else pause();
+  });
+});
+
+playbtn.addEventListener("click", () => playing ? pause() : play());
+document.getElementById("prevbtn").addEventListener("click", () => loadSegment(segIdx - 1, playing));
+document.getElementById("nextbtn").addEventListener("click", () => loadSegment(segIdx + 1, playing));
+eventsel.addEventListener("change", () => selectEvent(eventsel.value));
+
+// keyboard: space=play/pause, arrows=prev/next segment
+document.addEventListener("keydown", e => {
+  if (e.code === "Space") { e.preventDefault(); playing ? pause() : play(); }
+  else if (e.code === "ArrowRight") loadSegment(segIdx + 1, playing);
+  else if (e.code === "ArrowLeft") loadSegment(segIdx - 1, playing);
+});
+
+statusEl.textContent = "Loading…";
+fetch("cgi-bin/videolist.sh", { cache: "no-store" })
+  .then(r => r.text())
+  .then(text => {
+    buildModel(text);
+    populateSelect();
+    statusEl.textContent = "";
+    if (events.length) selectEvent(events[0].key);
+    else statusEl.textContent = "No recordings found on the drive yet.";
+  })
+  .catch(err => { statusEl.textContent = "Failed to load recordings: " + err; });
+</script>
+</body>
+</html>

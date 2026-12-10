@@ -1,0 +1,146 @@
+#!/bin/bash -eu
+#
+# Battery watchdog for a UPS/battery HAT (e.g. Geekworm X1200). Runs as an
+# independent background loop (launched by archiveloop), so it is NOT affected by
+# whatever state the archive loop is in (e.g. blocked retrying an unreachable
+# NAS). It shuts the Pi down cleanly in two cases, both only while ON BATTERY:
+#
+#   1. Low battery: charge <= LOW_BATTERY_PERCENT (default 20).
+#   2. Idle on battery: SHUTDOWN_WHEN_DONE_ON_BATTERY=true and no archive is in
+#      progress (i.e. uploads are done / nothing to do) -- conserves the pack for
+#      short drives that can't recharge it.
+#
+# Never acts while plugged in (ac=1), when the adapter state is unknown (-1), or
+# while an auto-upgrade is applying (so an upgrade always finishes first).
+# Relies on the environment archiveloop exports: log() and the notification
+# provider settings used by send-push-message. It also sources the config file
+# directly so it starts correctly even if launched without those exported.
+
+# Load config directly (archiveloop launches us as a child; don't rely on the
+# parent having exported BATTERY_MONITOR_ENABLED / PUSHOVER_* etc).
+CONF=/root/rivianusb_setup_variables.conf
+if [ -r "$CONF" ]
+then
+  set -a
+  # shellcheck disable=SC1090
+  . "$CONF"
+  set +a
+fi
+
+if [ "${BATTERY_MONITOR_ENABLED:-false}" != "true" ]
+then
+  log "Battery Watchdog: not enabled."
+  exit 0
+fi
+
+if [ ! -x /root/bin/read-battery ]
+then
+  log "Battery Watchdog: read-battery not installed; disabling."
+  exit 0
+fi
+
+threshold="${LOW_BATTERY_PERCENT:-20}"
+low_count=0
+idle_count=0
+prev_ac=""
+
+# archiveloop touches this while an archive/upload is running.
+ARCHIVE_FLAG=/tmp/archive-in-progress
+
+# True while an auto-upgrade is applying. maybe_auto_upgrade launches the upgrade
+# as its own transient unit (rivianusb-auto-upgrade.service) and only when
+# plugged in, so this just covers the case where power is lost mid-upgrade: let
+# it finish (it reboots), then a later pass shuts down if still on battery.
+function upgrade_in_progress () {
+  systemctl is-active --quiet rivianusb-auto-upgrade.service
+}
+
+log "Battery Watchdog: started (floor <=${threshold}% on battery; idle-on-battery=${SHUTDOWN_WHEN_DONE_ON_BATTERY:-false})."
+
+function do_shutdown () {
+  local reason="$1" pct="$2" volt="$3"
+  log "Battery Watchdog: $reason (${pct}% ${volt}V) - shutting down."
+  /root/bin/send-push-message "${NOTIFICATION_TITLE:-RivianUSB}:" \
+    "$reason (${pct}%) - shutting down to protect the card." \
+    || log "Battery Watchdog: push failed (likely no internet)."
+  sync
+  sleep 5   # give the notification a moment to leave
+  shutdown -h now "rivianusb: $reason" || poweroff
+  exit 0
+}
+
+while true
+do
+  if out=$(/root/bin/read-battery 2>/dev/null)
+  then
+    set -- $out
+    pct=${1:-100}
+    volt=${2:-0}
+    ac=${3:--1}
+
+    # Log power-source transitions so the log shows when the car cut/restored
+    # power (helps answer "why didn't it shut down" -- e.g. car kept USB powered).
+    if [ "$ac" != "$prev_ac" ]
+    then
+      case "$ac" in
+        0) log "Battery Watchdog: now ON BATTERY (${pct}% ${volt}V)." ;;
+        1) log "Battery Watchdog: now on EXTERNAL power (${pct}% ${volt}V)." ;;
+        *) log "Battery Watchdog: power state UNKNOWN (${pct}% ${volt}V)." ;;
+      esac
+      prev_ac="$ac"
+    fi
+
+    if upgrade_in_progress
+    then
+      # Don't cut power while an upgrade is applying; reset the counters so we
+      # start fresh once it's done (it reboots on success).
+      if [ "$low_count" -ne 0 ] || [ "$idle_count" -ne 0 ]
+      then
+        log "Battery Watchdog: upgrade in progress - deferring shutdown."
+      fi
+      low_count=0
+      idle_count=0
+    else
+      # 1. Low-battery floor: on battery, at/below threshold.
+      if [ "$ac" = "0" ] && [ "$pct" -le "$threshold" ]
+      then
+        low_count=$((low_count + 1))
+      else
+        low_count=0
+      fi
+
+      # 2. Idle on battery: feature on, on battery, and not mid-archive.
+      if [ "${SHUTDOWN_WHEN_DONE_ON_BATTERY:-false}" = "true" ] \
+         && [ "$ac" = "0" ] && [ ! -e "$ARCHIVE_FLAG" ]
+      then
+        idle_count=$((idle_count + 1))
+      else
+        idle_count=0
+      fi
+
+      # Visible countdown while on battery, so the log shows progress toward a
+      # shutdown (and why one isn't happening, e.g. an archive still running).
+      if [ "$ac" = "0" ]
+      then
+        local_note=""
+        [ -e "$ARCHIVE_FLAG" ] && local_note=" (archive in progress)"
+        log "Battery Watchdog: on battery ${pct}% - idle ${idle_count}/2, low ${low_count}/2${local_note}."
+      fi
+
+      # Require two consecutive confirmations (~2 min) so a glitchy read or a
+      # brief blip can't trigger an unnecessary shutdown.
+      if [ "$low_count" -ge 2 ]
+      then
+        do_shutdown "Low battery on battery power" "$pct" "$volt"
+      fi
+      if [ "$idle_count" -ge 2 ]
+      then
+        do_shutdown "Idle on battery, uploads done" "$pct" "$volt"
+      fi
+    fi
+  else
+    log "Battery Watchdog: couldn't read the fuel gauge."
+  fi
+
+  sleep 60
+done
